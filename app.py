@@ -6,7 +6,6 @@ import time
 import numpy as np
 import pandas as pd
 import streamlit as st
-import tensorflow as tf
 
 from drift_monitor import (
     clear_logs,
@@ -27,12 +26,72 @@ st.set_page_config(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+class PortablePreprocessor:
+    """Pure-NumPy fallback matching the fitted RobustScaler + StandardScaler pipeline."""
+
+    def __init__(self, params: dict):
+        self.robust_cols = params["robust_cols"]
+        self.robust_center = np.asarray(params["robust_center"], dtype=np.float64)
+        self.robust_scale = np.asarray(params["robust_scale"], dtype=np.float64)
+        self.std_cols = params["std_cols"]
+        self.std_mean = np.asarray(params["std_mean"], dtype=np.float64)
+        self.std_scale = np.asarray(params["std_scale"], dtype=np.float64)
+
+    def transform(self, df: pd.DataFrame) -> np.ndarray:
+        x_rob = (df[self.robust_cols].to_numpy(dtype=np.float64) - self.robust_center) / self.robust_scale
+        x_std = (df[self.std_cols].to_numpy(dtype=np.float64) - self.std_mean) / self.std_scale
+        return np.hstack([x_rob, x_std])
+
+
+class NumpyANNModel:
+    """Pure-NumPy inference model using exact weights exported from model.keras."""
+
+    def __init__(self, weights_path: str):
+        data = np.load(weights_path, allow_pickle=False)
+        self.w0 = data["w0"].astype(np.float64)
+        self.b0 = data["b0"].astype(np.float64)
+        self.gamma = data["gamma"].astype(np.float64)
+        self.beta = data["beta"].astype(np.float64)
+        self.moving_mean = data["moving_mean"].astype(np.float64)
+        self.moving_variance = data["moving_variance"].astype(np.float64)
+        self.bn_epsilon = float(data["bn_epsilon"][0])
+        self.w1 = data["w1"].astype(np.float64)
+        self.b1 = data["b1"].astype(np.float64)
+        self.act0 = str(data["act0"][0])
+
+    def predict(self, X: np.ndarray, batch_size: int = 512, verbose: int = 0) -> np.ndarray:
+        h = np.asarray(X, dtype=np.float64) @ self.w0 + self.b0
+        if self.act0 == "tanh":
+            h = np.tanh(h)
+        elif self.act0 == "relu":
+            h = np.maximum(h, 0.0)
+        h = self.gamma * (h - self.moving_mean) / np.sqrt(self.moving_variance + self.bn_epsilon) + self.beta
+        logits = h @ self.w1 + self.b1
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -60.0, 60.0)))
+        return probs
+
+
 # ── Load artefacts ─────────────────────────────────────────────────────────────
 @st.cache_resource
 def load_artifacts():
-    with open(os.path.join(BASE_DIR, "preprocessor.pkl"), "rb") as f:
-        preprocessor = pickle.load(f)
-    model = tf.keras.models.load_model(os.path.join(BASE_DIR, "model.keras"))
+    # Load preprocessor (pickle first, portable JSON fallback across Python/sklearn versions)
+    prep_pkl = os.path.join(BASE_DIR, "preprocessor.pkl")
+    prep_json = os.path.join(BASE_DIR, "preprocessor_params.json")
+    try:
+        with open(prep_pkl, "rb") as f:
+            preprocessor = pickle.load(f)
+    except Exception:
+        with open(prep_json, "r", encoding="utf-8") as f:
+            preprocessor = PortablePreprocessor(json.load(f))
+
+    # Load model (NumPy weights for fast & Python-3.14-safe inference, or Keras fallback)
+    weights_npz = os.path.join(BASE_DIR, "model_weights.npz")
+    keras_path = os.path.join(BASE_DIR, "model.keras")
+    if os.path.exists(weights_npz):
+        model = NumpyANNModel(weights_npz)
+    else:
+        import tensorflow as tf
+        model = tf.keras.models.load_model(keras_path)
 
     config_path = os.path.join(BASE_DIR, "model_config.json")
     if os.path.exists(config_path):
@@ -88,8 +147,8 @@ st.markdown(
 if not artifacts_loaded:
     st.error(
         f"⚠️ Could not load model artefacts. "
-        f"Make sure `preprocessor.pkl` and `model.keras` are in the same "
-        f"directory as this script.\n\n`{load_error}`"
+        f"Make sure `preprocessor.pkl` / `preprocessor_params.json` and "
+        f"`model_weights.npz` / `model.keras` are in the same directory as this script.\n\n`{load_error}`"
     )
     st.stop()
 
